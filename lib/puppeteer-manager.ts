@@ -14,6 +14,7 @@ import fs from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import puppeteer, { Browser, Page } from 'puppeteer';
+import { info } from 'console';
 
 const DATA_DIR = process.env.DATA_DIR || './data';
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -199,12 +200,20 @@ async function postCommentDirectly(page: Page, text: string) {
 }
 
 
-async function attemptPostingWithRetries(page: Page, imagePath: string, text: string, job: { stopRequested: boolean }) {
+async function attemptPostingWithRetries(
+  page: Page,
+  imagePath: string,
+  text: string,
+  job: { stopRequested: boolean },
+  results: any[]
+) {
   const MAX_ATTEMPTS = 3;
+
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     if (job.stopRequested) return false;
 
     try {
+      // klik tombol "Postingan Anonim" kalau ada
       const anonBtn = await page.waitForSelector("xpath///span[text()='Postingan Anonim']", { timeout: 10000 }).catch(()=>null);
       if (job.stopRequested) return false;
       if (anonBtn) await anonBtn.click().catch(()=>{});
@@ -217,44 +226,51 @@ async function attemptPostingWithRetries(page: Page, imagePath: string, text: st
       await page.waitForSelector(textAreaSelector, { visible: true, timeout: 10000 }).catch(()=>{});
       if (job.stopRequested) return false;
 
+      // pilih gambar
       const [fileChooser] = await Promise.all([
         page.waitForFileChooser({ timeout: 10000 }),
         page.click('div[aria-label="Foto/video"]').catch(()=>{})
       ]);
       if (job.stopRequested) return false;
-      if (fileChooser) await fileChooser.accept([imagePath]);
-      const buttons = await page.$$('button');
-      for (const b of buttons) {
-        if (job.stopRequested) return false;
-        const t = (await page.evaluate(el => el.textContent, b) || '').toLowerCase();
-        if (t.includes('kirim') || t.includes('posting') || t.includes('post')) {
-          await b.click().catch(()=>{});
-          await delay(3000);
-
-          const commentOk = await postCommentDirectly(page, text);
-          if (commentOk) {
-          console.log("✅ Postingan dan komentar berhasil");
-          return true;
-      } else {
-          console.log("⚠️ Postingan berhasil tapi komentar gagal");
-          return false;
+      if (fileChooser) {
+        await fileChooser.accept([imagePath]);
       }
-}
+
+      // tunggu tombol "Kirim" aktif
+      const postButtonSelector = 'div[aria-label="Kirim"][role="button"]:not([aria-disabled="true"])';
+      await page.waitForSelector(postButtonSelector, { visible: true, timeout: 60000 });
+      // klik kirim
+      await page.click(postButtonSelector);
+
+
+      // coba komentar setelah posting
+      const commentOk = await postCommentDirectly(page, text);
+
+      if (commentOk) {
+        results.push({ post: true, comment: true, message: 'Postingan dan komentar berhasil' });
+      } else {
+        results.push({ post: true, comment: false, message: 'Postingan ditangguhkan' });
       }
 
       return true;
-    } catch {
+
+    } catch (err) {
+      console.error(`⚠️ Error attempt ${attempt}:`, err);
+
       if (job.stopRequested) return false;
       if (attempt < MAX_ATTEMPTS) {
         await page.reload({ waitUntil: 'networkidle2' }).catch(()=>{});
         await delay(5000);
       } else {
+        results.push({ post: false, comment: false, message: String(err) });
         return false;
       }
     }
   }
+
   return false;
 }
+
 
 export async function startPostAndComment(userId: string, sessionNames: string[], imagePath: string, commentText: string) {
   const jobId = uuidv4();
@@ -310,7 +326,7 @@ export async function startPostAndComment(userId: string, sessionNames: string[]
             await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 }).catch(()=>{});
             if (job.stopRequested) break;
 
-            const ok = await attemptPostingWithRetries(page, imagePath, commentText, job);
+            const ok = await attemptPostingWithRetries(page, imagePath, commentText, job, results);
             results.push({ session: sessName, group: url, ok });
             await delay(5000);
           }
@@ -331,15 +347,21 @@ export async function startPostAndComment(userId: string, sessionNames: string[]
   return { jobId, results };
 }
 
-export function stopAll() {
-  // minta stop untuk semua job yang berjalan
+export async function stopAll() {
   for (const [id, j] of JOBS.entries()) {
     j.stopRequested = true;
+
     for (const b of j.browsers) {
       try {
-        b.close().catch(()=>{});
-      } catch {}
+        await b.close();
+      } catch {
+        const proc = b.process();
+        if (proc) {
+          try { proc.kill('SIGKILL'); } catch {}
+        }
+      }
     }
-    JOBS.delete(id);
   }
+
+  JOBS.clear();
 }
