@@ -11,16 +11,6 @@ out/
 dist/
 coverage/
 
-# Env
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-# Prisma
-prisma/dev.db
-prisma/dev.db-journal
 
 # Puppeteer
 data/

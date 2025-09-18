@@ -13,9 +13,10 @@ export async function GET(req: Request) {
   const userId = (session as any).user.id;
 
   const sessions = await prisma.session.findMany({
-    where: { userId },
-    orderBy: { createdAt: 'desc' }
-  });
+  where: { userId },
+  select: { id: true, name: true, path: true, createdAt: true}
+});
+
 
   return NextResponse.json({ sessions });
 }

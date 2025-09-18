@@ -10,6 +10,7 @@ import fs from 'fs';
 import path from 'path';
 import { startPostAndComment } from '@/lib/puppeteer-manager';
 
+
 export async function POST(req: Request) {
   const session = await getServerSession(authOptions);
   if (!session) return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
@@ -19,10 +20,12 @@ export async function POST(req: Request) {
   const file = form.get('image') as unknown as File;
   const comment = form.get('comment') as string | null;
   const sessionsField = form.get('sessions') as string | null;
+  const concurrencyField = form.get('concurrency') as string | null;
 
   if (!file || !comment || !sessionsField) return NextResponse.json({ error: 'image, comment, atau sessions hilang' }, { status: 400 });
 
   const selSessions = JSON.parse(sessionsField) as string[];
+  const concurrency = concurrencyField ? parseInt(concurrencyField) : 3;
 
   // simpan image sementara
   const uploadDir = process.env.UPLOAD_DIR || './public/uploads';
@@ -32,7 +35,7 @@ export async function POST(req: Request) {
   const filepath = path.join(uploadDir, filename);
   fs.writeFileSync(filepath, buffer);
 
-  const result = await startPostAndComment(userId, selSessions, filepath, comment);
+  const result = await startPostAndComment(userId, selSessions, filepath, comment, concurrency);
 
   // optionally hapus file setelah selesai
   try { fs.unlinkSync(filepath); } catch {}

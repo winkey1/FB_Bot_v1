@@ -14,12 +14,13 @@ import fs from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import puppeteer, { Browser, Page } from 'puppeteer';
-import { info } from 'console';
 
 const DATA_DIR = process.env.DATA_DIR || './data';
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-type Account = { email: string; password: string };
+type Account = { nomorAkun: string; email: string; password: string };
+
+
 
 const JOBS: Map<string, {
   browsers: Browser[],
@@ -42,21 +43,26 @@ function ensureUserDir(userId: string) {
   return dir;
 }
 
-export async function startCreateSessions(userId: string, accounts: Account[]) {
+export async function startCreateSessions(userId: string, accounts: Account[], concurrency: number) {
   const jobId = uuidv4();
   JOBS.set(jobId, { browsers: [], stopRequested: false });
   const job = JOBS.get(jobId)!;
 
   const userDir = ensureUserDir(userId);
-  const concurrency = 3;
   let index = 0;
-  const results: { email: string; ok: boolean; message?: string; path?: string }[] = [];
+  const results: { 
+  nomorAkun: string; 
+  email: string; 
+  ok: boolean; 
+  message?: string; 
+  path?: string 
+}[] = [];
 
   async function worker() {
     while (index < accounts.length && !job.stopRequested) {
       const i = index++;
       const acc = accounts[i];
-      const sessName = sanitizeName(acc.email);
+      const sessName = sanitizeName(acc.nomorAkun);
       const sessionPath = path.join(userDir, sessName);
 
       try {
@@ -85,9 +91,20 @@ export async function startCreateSessions(userId: string, accounts: Account[]) {
           ]);
           // beri waktu 15 detik sesuai requirement
           await delay(15000);
-          results.push({ email: acc.email, ok: true, path: sessionPath });
+          results.push({ 
+            nomorAkun: acc.nomorAkun,  // ✅ konsisten
+            email: acc.email, 
+            ok: true, 
+            path: sessionPath 
+          });
         } catch (err) {
-          results.push({ email: acc.email, ok: false, message: 'Gagal login atau selector berubah' });
+          results.push({ 
+          nomorAkun: acc.nomorAkun, 
+          email: acc.email, 
+          ok: false, 
+          message: 'Gagal login atau selector berubah' 
+        });
+
         }
 
         // tutup browser untuk menulis userDataDir ke disk; session akan tersimpan di folder
@@ -95,7 +112,13 @@ export async function startCreateSessions(userId: string, accounts: Account[]) {
         // hapus browser dari job.browsers
         job.browsers = job.browsers.filter(b => b !== browser);
       } catch (err: any) {
-        results.push({ email: acc.email, ok: false, message: err.message });
+        results.push({ 
+          nomorAkun: acc.nomorAkun, 
+          email: acc.email, 
+          ok: false, 
+          message: 'Gagal login atau selector berubah' 
+        });
+
       }
 
       // jika diminta stop, break
@@ -111,7 +134,13 @@ export async function startCreateSessions(userId: string, accounts: Account[]) {
   return { jobId, results };
 }
 
-export async function startJoinGroups(userId: string, sessionNames: string[], groupLinks: string[]) {
+export async function startJoinGroups(
+  userId: string,
+  sessionNames: string[],
+  groupLinks: string[],
+  groupLimit: number,
+  concurrency: number
+) {
   const jobId = uuidv4();
   JOBS.set(jobId, { browsers: [], stopRequested: false });
   const job = JOBS.get(jobId)!;
@@ -119,14 +148,22 @@ export async function startJoinGroups(userId: string, sessionNames: string[], gr
   const userDir = ensureUserDir(userId);
   const results: any[] = [];
 
-  // limit group per session to 10
-  const groupLimit = 10;
-
   for (const sessName of sessionNames) {
     if (job.stopRequested) break;
     const sessionPath = path.join(userDir, sanitizeName(sessName));
+
+    let sessionSuccess = 0;
+    let sessionFail = 0;
+    const sessionResults: any[] = [];
+
     if (!fs.existsSync(sessionPath)) {
-      results.push({ session: sessName, ok: false, message: 'Session folder tidak ditemukan' });
+      results.push({
+        session: sessName,
+        ok: false,
+        message: 'Session folder tidak ditemukan',
+        summary: { success: 0, failed: 1, total: 1 },
+        groups: []
+      });
       continue;
     }
 
@@ -144,14 +181,7 @@ export async function startJoinGroups(userId: string, sessionNames: string[], gr
         const link = groupLinks[i];
         try {
           await page.goto(link, { waitUntil: 'networkidle2', timeout: 30000 });
-          // coba beberapa selector tombol gabung
-          const possible = [
-            'text/Gabung', // modern FB textual match (Playwright style not supported), fallback below
-            'button[aria-label="Bergabung"]',
-            'button:has-text("Bergabung")',
-            'button'
-          ];
-          // pendekatan sederhana: cari button yang mengandung kata 'Gabung' / 'Join'
+
           const allButtons = await page.$$('button');
           let joined = false;
           for (const b of allButtons) {
@@ -159,26 +189,42 @@ export async function startJoinGroups(userId: string, sessionNames: string[], gr
             if (!text) continue;
             const lower = text.toLowerCase();
             if (lower.includes('gabung') || lower.includes('join')) {
-              await b.click().catch(()=>{});
+              await b.click().catch(() => {});
               await delay(3000);
               joined = true;
               break;
             }
           }
-          results.push({ session: sessName, group: link, ok: joined });
+
+          sessionResults.push({ group: link, ok: joined });
+          if (joined) sessionSuccess++;
+          else sessionFail++;
         } catch (err: any) {
-          results.push({ session: sessName, group: link, ok: false, message: err.message });
+          sessionResults.push({ group: link, ok: false, message: err.message });
+          sessionFail++;
         }
       }
     } finally {
       await browser.close();
       job.browsers = job.browsers.filter(b => b !== browser);
     }
+
+    results.push({
+      nomor_akun: sessName, // <== kalau sessionName = email, bisa map ke nomor_akun dari DB
+      session: sessName,
+      groups: sessionResults,
+      summary: {
+        success: sessionSuccess,
+        failed: sessionFail,
+        total: sessionSuccess + sessionFail,
+      }
+    });
   }
 
   JOBS.delete(jobId);
   return { jobId, results };
 }
+
 
 async function postCommentDirectly(page: Page, text: string) {
   const COMMENT_TEXTBOX_SELECTOR = 'div[aria-label="Komentari sebagai Peserta anonim"][role="textbox"]';
@@ -204,80 +250,74 @@ async function attemptPostingWithRetries(
   page: Page,
   imagePath: string,
   text: string,
-  job: { stopRequested: boolean },
-  results: any[]
-) {
+  job: { stopRequested: boolean }
+): Promise<{ ok: boolean; message: string; comment?: boolean }> {
   const MAX_ATTEMPTS = 3;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    if (job.stopRequested) return false;
+    if (job.stopRequested) return { ok: false, message: "Stopped" };
 
     try {
       // klik tombol "Postingan Anonim" kalau ada
       const anonBtn = await page.waitForSelector("xpath///span[text()='Postingan Anonim']", { timeout: 10000 }).catch(()=>null);
-      if (job.stopRequested) return false;
+      if (job.stopRequested) return { ok: false, message: "Stopped" };
       if (anonBtn) await anonBtn.click().catch(()=>{});
 
       const createAnonBtn = await page.waitForSelector("xpath///span[text()='Buat Postingan Anonim']", { timeout: 10000 }).catch(()=>null);
-      if (job.stopRequested) return false;
+      if (job.stopRequested) return { ok: false, message: "Stopped" };
       if (createAnonBtn) await createAnonBtn.click().catch(()=>{});
 
       const textAreaSelector = 'div[aria-placeholder="Kirim postingan anonim..."]';
       await page.waitForSelector(textAreaSelector, { visible: true, timeout: 10000 }).catch(()=>{});
-      if (job.stopRequested) return false;
+      if (job.stopRequested) return { ok: false, message: "Stopped" };
 
       // pilih gambar
       const [fileChooser] = await Promise.all([
         page.waitForFileChooser({ timeout: 10000 }),
         page.click('div[aria-label="Foto/video"]').catch(()=>{})
       ]);
-      if (job.stopRequested) return false;
-      if (fileChooser) {
-        await fileChooser.accept([imagePath]);
-      }
+      if (job.stopRequested) return { ok: false, message: "Stopped" };
+      if (fileChooser) await fileChooser.accept([imagePath]);
 
       // tunggu tombol "Kirim" aktif
       const postButtonSelector = 'div[aria-label="Kirim"][role="button"]:not([aria-disabled="true"])';
       await page.waitForSelector(postButtonSelector, { visible: true, timeout: 60000 });
-      // klik kirim
       await page.click(postButtonSelector);
 
-
-      // coba komentar setelah posting
+      // komentar
       const commentOk = await postCommentDirectly(page, text);
 
-      if (commentOk) {
-        results.push({ post: true, comment: true, message: 'Postingan dan komentar berhasil' });
-      } else {
-        results.push({ post: true, comment: false, message: 'Postingan ditangguhkan' });
-      }
-
-      return true;
+      return commentOk
+        ? { ok: true, message: "Postingan dan komentar berhasil", comment: true }
+        : { ok: true, message: "Postingan berhasil, komentar gagal", comment: false };
 
     } catch (err) {
-      console.error(`⚠️ Error attempt ${attempt}:`, err);
-
-      if (job.stopRequested) return false;
+      if (job.stopRequested) return { ok: false, message: "Stopped" };
       if (attempt < MAX_ATTEMPTS) {
         await page.reload({ waitUntil: 'networkidle2' }).catch(()=>{});
         await delay(5000);
       } else {
-        results.push({ post: false, comment: false, message: String(err) });
-        return false;
+        return { ok: false, message: String(err) };
       }
     }
   }
 
-  return false;
+  return { ok: false, message: "Max attempts reached" };
 }
 
 
-export async function startPostAndComment(userId: string, sessionNames: string[], imagePath: string, commentText: string) {
+
+export async function startPostAndComment(
+  userId: string,
+  sessionNames: string[],
+  imagePath: string,
+  commentText: string,
+  concurrency: number
+) {
   const jobId = uuidv4();
   JOBS.set(jobId, { browsers: [], stopRequested: false });
   const job = JOBS.get(jobId)!;
   const userDir = ensureUserDir(userId);
-  const concurrency = 3;
 
   const results: any[] = [];
   let idx = 0;
@@ -287,8 +327,18 @@ export async function startPostAndComment(userId: string, sessionNames: string[]
       const i = idx++;
       const sessName = sessionNames[i];
       const sessionPath = path.join(userDir, sanitizeName(sessName));
+
+      let success = 0, failed = 0;
+      const sessionResults: any[] = [];
+
       if (!fs.existsSync(sessionPath)) {
-        results.push({ session: sessName, ok: false, message: 'session tidak ditemukan' });
+        results.push({
+          session: sessName,
+          ok: false,
+          message: 'session tidak ditemukan',
+          summary: { success: 0, failed: 1, total: 1 },
+          groups: []
+        });
         continue;
       }
 
@@ -326,17 +376,29 @@ export async function startPostAndComment(userId: string, sessionNames: string[]
             await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 }).catch(()=>{});
             if (job.stopRequested) break;
 
-            const ok = await attemptPostingWithRetries(page, imagePath, commentText, job, results);
-            results.push({ session: sessName, group: url, ok });
+            const result = await attemptPostingWithRetries(page, imagePath, commentText, job);
+            sessionResults.push({ group: url, ...result });
+
+            if (result.ok) success++;
+            else failed++;
+
             await delay(5000);
           }
         } catch {
-          results.push({ session: sessName, ok: false, message: 'Gagal ambil pinned groups' });
+          failed++;
+          sessionResults.push({ ok: false, message: 'Gagal ambil pinned groups' });
         }
       } finally {
         await browser.close().catch(()=>{});
         job.browsers = job.browsers.filter(b => b !== browser);
       }
+
+      results.push({
+        nomor_akun: sessName, 
+        session: sessName,
+        groups: sessionResults,
+        summary: { success, failed, total: success + failed }
+      });
     }
   }
 
@@ -347,21 +409,36 @@ export async function startPostAndComment(userId: string, sessionNames: string[]
   return { jobId, results };
 }
 
+
 export async function stopAll() {
+  const results: { jobId: string, closed: string[], killed: string[] }[] = [];
+
   for (const [id, j] of JOBS.entries()) {
     j.stopRequested = true;
+    const closed: string[] = [];
+    const killed: string[] = [];
 
     for (const b of j.browsers) {
       try {
         await b.close();
+        closed.push("closed");
       } catch {
         const proc = b.process();
         if (proc) {
-          try { proc.kill('SIGKILL'); } catch {}
+          try { 
+            proc.kill('SIGKILL'); 
+            killed.push("killed");
+          } catch {
+            killed.push("kill-failed");
+          }
         }
       }
     }
+
+    results.push({ jobId: id, closed, killed });
   }
 
   JOBS.clear();
+  return { stopped: results };
 }
+
